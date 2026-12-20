@@ -52,17 +52,46 @@ class Msys:
         return self.rodar(f"cygpath -u '{caminho}'").strip()
 
 
-def pacotes_das_dlls(msys: Msys, dlls: list[str]) -> tuple[dict, list[str]]:
-    """{pacote: {"versao": ..., "dlls": [...]}} e a lista de DLLs sem pacote."""
-    alvos = " ".join(f"'{REPO}/bin/{d}'" for d in dlls)
-    saida = msys.rodar(f"pacman -F --machinereadable {alvos}", verificar=False)
+def _ler_resultado(saida: str) -> dict[str, tuple[str, str]]:
+    """{nome da DLL em minúsculas: (pacote, versão)} a partir de pacman -F --machinereadable."""
     por_dll: dict[str, tuple[str, str]] = {}
     for linha in saida.splitlines():
         partes = linha.split("\0")
-        if len(partes) < 4 or partes[0] != REPO:
+        if len(partes) < 4 or partes[0] != REPO or not partes[3].startswith(f"{REPO}/bin/"):
             continue
-        repo, pacote, versao, caminho = partes[:4]
+        _, pacote, versao, caminho = partes[:4]
         por_dll.setdefault(Path(caminho).name.lower(), (pacote, versao))
+    return por_dll
+
+
+SUFIXO_VERSAO = re.compile(r"^(.+)-\d+\.dll$", re.I)  # libleptonica-6.dll -> libleptonica
+
+
+def _regex_posix(texto: str) -> str:
+    return re.sub(r"([.+*?()\[\]{}^$|\\])", r"\\\1", texto)
+
+
+def pacotes_das_dlls(msys: Msys, dlls: list[str]) -> tuple[dict, list[str]]:
+    """{pacote: {"versao": ..., "dlls": [...], "aproximadas": [...]}} e a lista de DLLs sem pacote.
+
+    Primeiro procura o nome exato da DLL. Se o MSYS2 atual já trocou a biblioteca por
+    uma versão com outro número no nome (libleptonica-6.dll -> libleptonica-7.dll),
+    procura a mesma biblioteca com qualquer número: o pacote e o texto de licença são
+    os mesmos. Esses casos ficam marcados no índice.
+    """
+    alvos = " ".join(f"'{REPO}/bin/{d}'" for d in dlls)
+    por_dll = _ler_resultado(msys.rodar(f"pacman -F --machinereadable {alvos}", verificar=False))
+    aproximada: dict[str, str] = {}
+    for d in dlls:
+        m = SUFIXO_VERSAO.match(d)
+        if d.lower() in por_dll or not m:
+            continue
+        padrao = f"^{_regex_posix(m.group(1))}-[0-9]+\\.dll$"
+        achados = _ler_resultado(msys.rodar(f"pacman -Fx --machinereadable '{padrao}'", verificar=False))
+        if achados:
+            nome = sorted(achados)[-1]
+            por_dll[d.lower()] = achados[nome]
+            aproximada[d] = nome
     pacotes: dict[str, dict] = {}
     sem_pacote = []
     for d in dlls:
@@ -70,7 +99,10 @@ def pacotes_das_dlls(msys: Msys, dlls: list[str]) -> tuple[dict, list[str]]:
             sem_pacote.append(d)
             continue
         pacote, versao = por_dll[d.lower()]
-        pacotes.setdefault(pacote, {"versao": versao, "dlls": []})["dlls"].append(d)
+        info = pacotes.setdefault(pacote, {"versao": versao, "dlls": [], "aproximadas": []})
+        info["dlls"].append(d)
+        if d in aproximada:
+            info["aproximadas"].append(f"{d} (no MSYS2 atual: {aproximada[d]})")
     return pacotes, sem_pacote
 
 
@@ -198,8 +230,11 @@ def main() -> int:
                     nome = f"{origem.parent.name}_{origem.name}"
                 shutil.copy2(origem, pasta / nome)
                 copiados.append(nome)
+            nota = f" Versão diferente no MSYS2 atual: {'; '.join(info['aproximadas'])}." if info["aproximadas"] else ""
             linhas.append(f"| {curto} | {info['versao']} | {', '.join(sorted(info['dlls'], key=str.lower))} "
-                          f"| {', '.join(f'{curto}/{n}' for n in copiados)}{fonte} |")
+                          f"| {', '.join(f'{curto}/{n}' for n in copiados)}{fonte}{nota} |")
+            for aviso in info["aproximadas"]:
+                print(f"    {aviso}: licença tirada do mesmo pacote ({curto})")
 
     indice = [
         "# Textos de licença das bibliotecas do Tesseract (Windows)",
