@@ -565,10 +565,16 @@ def converter_lote(entradas, pasta_saida, usar_ocr=True, subpastas=True, sobresc
         destino = destino_dir / (arq.stem + sufixo + ".md")
         # casefold: no Mac e no Windows, "Contrato.md" e "contrato.md" são o mesmo arquivo
         if str(destino).casefold() in usados:
-            destino = destino_dir / f"{arq.stem}_{arq.suffix.lstrip('.').lower()}{sufixo}.md"
+            prefixo = f"{arq.stem}_{arq.suffix.lstrip('.').lower()}"
+            destino = destino_dir / f"{prefixo}{sufixo}.md"
+            numero = 2
+            while str(destino).casefold() in usados:
+                destino = destino_dir / f"{prefixo}_{numero}{sufixo}.md"
+                numero += 1
         usados.add(str(destino).casefold())
 
-        if destino.exists() and not sobrescrever:
+        # Na anonimização, só o caminho final após a revisão determina se já existe.
+        if not anonimizar and not sobrescrever and destino.exists():
             log(f"[{idx}/{len(validos)}] Pulado (ja existe): {destino.name}")
             pulados += 1
             continue
@@ -600,9 +606,15 @@ def converter_lote(entradas, pasta_saida, usar_ocr=True, subpastas=True, sobresc
             erros.append((base, f"\n[{datetime.now():%d/%m/%Y %H:%M}] {nome_rel}\n{detalhe}\n"))
 
     if anonimizar and pendentes and not (cancelar and cancelar()):
-        gravados, ja_existiam, anon = gravar_anonimizados(pendentes, log, revisar, sobrescrever, pasta_saida)
-        ok += gravados
-        pulados += ja_existiam
+        try:
+            gravados, ja_existiam, anon = gravar_anonimizados(
+                pendentes, log, revisar, sobrescrever, pasta_saida, propagar_erro=True)
+        except ErroAnonimizacao:
+            # O motor já registrou a falha. Cancelar a revisão não lança exceção.
+            falhas += len(pendentes)
+        else:
+            ok += gravados
+            pulados += ja_existiam
     elif anonimizar and pendentes:
         log("Nada foi salvo: a conversão foi interrompida antes da anonimização.")
 
@@ -619,12 +631,16 @@ def converter_lote(entradas, pasta_saida, usar_ocr=True, subpastas=True, sobresc
         progresso(len(validos), len(validos), "")
     dur = time.time() - inicio
     log(f"\nConcluido em {dur:.0f}s: {ok} convertido(s), {pulados} pulado(s), {falhas} com erro.")
-    if falhas:
+    if erros:
         log(f"Detalhes dos erros em: {pasta_saida / '_erros_conversao.log'}")
     return ok, pulados, falhas
 
 
-def gravar_anonimizados(pendentes, log, revisar=None, sobrescrever=False, pasta_saida=None):
+class ErroAnonimizacao(Exception):
+    """Falha do motor antes da gravação do lote."""
+
+
+def gravar_anonimizados(pendentes, log, revisar=None, sobrescrever=False, pasta_saida=None, *, propagar_erro=False):
     """Detecta os dados pessoais em todos os textos, pede a revisão e grava.
 
     Se algo falhar ou a revisão for cancelada, NADA é gravado: nunca sai um .md
@@ -649,6 +665,8 @@ def gravar_anonimizados(pendentes, log, revisar=None, sobrescrever=False, pasta_
         saidas = [(d, anon.aplicar(md)) for d, md in pendentes]
     except Exception as e:  # noqa: BLE001
         log(f"ERRO na anonimização ({e}). Nenhum arquivo foi salvo.")
+        if propagar_erro:
+            raise ErroAnonimizacao() from e
         return 0, 0, None
     gravados = ja_existiam = renomeados = 0
     usados = set()
