@@ -6,7 +6,8 @@ Uso:
 
 O Tesseract para Windows (UB Mannheim, instalado pelo Chocolatey no build) é
 compilado com bibliotecas do MSYS2 (repositório mingw64). Para cada DLL, o script:
-  1. descobre o pacote MSYS2 que a contém (pacman -F);
+  1. descobre o pacote MSYS2 que a contém (pacman -F); se a DLL saiu do mingw64,
+     procura a mesma biblioteca com outro número no nome e depois no ucrt64;
   2. baixa esse pacote, sem instalar nada (pacman -Sw);
   3. copia os arquivos de licença dele (share/licenses/<pacote>/, ou COPYING,
      LICENSE etc. em share/doc) para PASTA/<pacote>/;
@@ -52,35 +53,100 @@ class Msys:
         return self.rodar(f"cygpath -u '{caminho}'").strip()
 
 
-def pacotes_das_dlls(msys: Msys, dlls: list[str]) -> tuple[dict, list[str]]:
-    """{pacote: {"versao": ..., "dlls": [...]}} e a lista de DLLs sem pacote."""
-    alvos = " ".join(f"'{REPO}/bin/{d}'" for d in dlls)
-    saida = msys.rodar(f"pacman -F --machinereadable {alvos}", verificar=False)
+# Se o MSYS2 tirou uma biblioteca do mingw64, o mesmo pacote-base continua no ucrt64,
+# com o mesmo texto de licença (caso da leptonica em dez/2026).
+REPO_RESERVA = "ucrt64"
+PREFIXOS = {REPO: PREFIXO, REPO_RESERVA: "mingw-w64-ucrt-x86_64-"}
+
+
+def nome_curto(pacote: str) -> str:
+    for prefixo in PREFIXOS.values():
+        if pacote.startswith(prefixo):
+            return pacote[len(prefixo):]
+    return pacote
+
+
+def _ler_resultado(saida: str, repo: str) -> dict[str, tuple[str, str]]:
+    """{nome da DLL em minúsculas: (pacote, versão)} a partir de pacman -F --machinereadable."""
     por_dll: dict[str, tuple[str, str]] = {}
     for linha in saida.splitlines():
         partes = linha.split("\0")
-        if len(partes) < 4 or partes[0] != REPO:
+        if len(partes) < 4 or partes[0] != repo or not partes[3].startswith(f"{repo}/bin/"):
             continue
-        repo, pacote, versao, caminho = partes[:4]
+        _, pacote, versao, caminho = partes[:4]
         por_dll.setdefault(Path(caminho).name.lower(), (pacote, versao))
+    return por_dll
+
+
+SUFIXO_VERSAO = re.compile(r"^(.+)-\d+\.dll$", re.I)  # libleptonica-6.dll -> libleptonica
+
+
+def _regex_posix(texto: str) -> str:
+    return re.sub(r"([.+*?()\[\]{}^$|\\])", r"\\\1", texto)
+
+
+def _procurar(msys: Msys, dll: str, repo: str) -> tuple[str, str, str] | None:
+    """(pacote, versão, nome encontrado) para a DLL num repositório, ou None.
+
+    Tenta o nome exato e depois a mesma biblioteca com outro número no nome
+    (libleptonica-6.dll -> libleptonica-7.dll)."""
+    achados = _ler_resultado(msys.rodar(f"pacman -F --machinereadable '{repo}/bin/{dll}'", verificar=False), repo)
+    if dll.lower() in achados:
+        return (*achados[dll.lower()], dll)
+    m = SUFIXO_VERSAO.match(dll)
+    if not m:
+        return None
+    padrao = f"^{_regex_posix(m.group(1))}-[0-9]+\\.dll$"
+    achados = _ler_resultado(msys.rodar(f"pacman -Fx --machinereadable '{padrao}'", verificar=False), repo)
+    if not achados:
+        return None
+    nome = sorted(achados)[-1]
+    return (*achados[nome], nome)
+
+
+def pacotes_das_dlls(msys: Msys, dlls: list[str]) -> tuple[dict, list[str]]:
+    """{pacote: {"repo", "versao", "dlls", "notas"}} e a lista de DLLs sem pacote.
+
+    Primeiro procura todas as DLLs pelo nome exato no mingw64. As que faltarem são
+    procuradas com outro número no nome e, depois, no ucrt64. Esses casos ficam
+    anotados no índice.
+    """
+    alvos = " ".join(f"'{REPO}/bin/{d}'" for d in dlls)
+    por_dll = {d: (*v, REPO, "") for d, v in
+               _ler_resultado(msys.rodar(f"pacman -F --machinereadable {alvos}", verificar=False), REPO).items()}
+    for d in dlls:
+        if d.lower() in por_dll:
+            continue
+        for repo in (REPO, REPO_RESERVA):
+            achado = _procurar(msys, d, repo)
+            if achado:
+                pacote, versao, nome = achado
+                nota = [] if repo == REPO else [f"{repo}, pois saiu do {REPO}"]
+                if nome.lower() != d.lower():
+                    nota.append(f"no MSYS2 atual a DLL é {nome}")
+                por_dll[d.lower()] = (pacote, versao, repo, f"{d}: {'; '.join(nota)}")
+                break
     pacotes: dict[str, dict] = {}
     sem_pacote = []
     for d in dlls:
         if d.lower() not in por_dll:
             sem_pacote.append(d)
             continue
-        pacote, versao = por_dll[d.lower()]
-        pacotes.setdefault(pacote, {"versao": versao, "dlls": []})["dlls"].append(d)
+        pacote, versao, repo, nota = por_dll[d.lower()]
+        info = pacotes.setdefault(pacote, {"repo": repo, "versao": versao, "dlls": [], "notas": []})
+        info["dlls"].append(d)
+        if nota:
+            info["notas"].append(nota)
     return pacotes, sem_pacote
 
 
-def arquivos_de_licenca(conteudo: list[str], pacote: str) -> list[str]:
-    curto = pacote[len(PREFIXO):] if pacote.startswith(PREFIXO) else pacote
+def arquivos_de_licenca(conteudo: list[str], pacote: str, repo: str = REPO) -> list[str]:
+    curto = nome_curto(pacote)
     arquivos = [c for c in conteudo if not c.endswith("/")]
-    proprios = [c for c in arquivos if c.startswith(f"{REPO}/share/licenses/")]
+    proprios = [c for c in arquivos if c.startswith(f"{repo}/share/licenses/")]
     if proprios:
         return proprios
-    docs = [c for c in arquivos if c.startswith(f"{REPO}/share/doc/") and NOME_LICENCA.match(Path(c).name)]
+    docs = [c for c in arquivos if c.startswith(f"{repo}/share/doc/") and NOME_LICENCA.match(Path(c).name)]
     if docs:
         return docs
     return [c for c in arquivos if curto in c and NOME_LICENCA.match(Path(c).name)]
@@ -158,11 +224,11 @@ def main() -> int:
         cache.mkdir()
         extraido.mkdir()
         cache_p, extraido_p = msys.posix(cache), msys.posix(extraido)
-        alvos = " ".join(f"{REPO}/{p}" for p in pacotes)
+        alvos = " ".join(f"{info['repo']}/{p}" for p, info in pacotes.items())
         if alvos:
             msys.rodar(f"pacman -Sw --noconfirm -dd --cachedir '{cache_p}' {alvos} >/dev/null")
         for pacote, info in sorted(pacotes.items()):
-            curto = pacote[len(PREFIXO):] if pacote.startswith(PREFIXO) else pacote
+            curto = nome_curto(pacote)
             padrao = re.compile(rf"^{re.escape(pacote)}-[^-]+-[^-]+-any\.pkg\.tar\.(zst|xz)$")
             arquivo = next((f for f in cache.iterdir() if padrao.match(f.name)), None)
             if arquivo is None:
@@ -170,7 +236,7 @@ def main() -> int:
                 continue
             arq_p = f"{cache_p}/{arquivo.name}"
             conteudo = msys.rodar(f"bsdtar -tf '{arq_p}'").splitlines()
-            licencas = arquivos_de_licenca(conteudo, pacote)
+            licencas = arquivos_de_licenca(conteudo, pacote, info["repo"])
             base_extracao = extraido
             fonte = ""
             if licencas:
@@ -198,8 +264,11 @@ def main() -> int:
                     nome = f"{origem.parent.name}_{origem.name}"
                 shutil.copy2(origem, pasta / nome)
                 copiados.append(nome)
+            nota = f" Obs.: {' / '.join(info['notas'])}." if info["notas"] else ""
             linhas.append(f"| {curto} | {info['versao']} | {', '.join(sorted(info['dlls'], key=str.lower))} "
-                          f"| {', '.join(f'{curto}/{n}' for n in copiados)}{fonte} |")
+                          f"| {', '.join(f'{curto}/{n}' for n in copiados)}{fonte}{nota} |")
+            for aviso in info["notas"]:
+                print(f"    {aviso} (licença do pacote {info['repo']}/{pacote})")
 
     indice = [
         "# Textos de licença das bibliotecas do Tesseract (Windows)",
