@@ -1,11 +1,11 @@
 # Versões exatas, as mesmas usadas para gerar a versão publicada.
 # O Dependabot propõe atualizações por pull request, e os testes rodam antes.
-pymupdf==2.1
-pymupdf4llm==2.1
-pymupdf_layout==2.1
-onnxruntime==1.31.1
+pymupdf==2.2
+pymupdf4llm==2.2
+pymupdf_layout==2.2
+onnxruntime==1.32.0
 mammoth==1.13.0
-markdownify==1.2.3
+markdownify==1.2.4
 python-pptx==1.0.2
 openpyxl==3.1.5
 xlrd==2.0.2
